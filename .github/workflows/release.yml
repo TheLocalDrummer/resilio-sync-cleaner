@@ -1,0 +1,91 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds the standalone programs and publishes a release with them attached.
+# Each download holds two programs: the window ("Resilio Sync Cleaner") and the command line ("resilio-clean").
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build for ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows }
+          - { os: macos-latest, name: macos-apple-silicon }
+          - { os: macos-15-intel, name: macos-intel }
+          - { os: ubuntu-22.04, name: linux-x64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the tests (Linux, with a virtual display for the window tests)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m unittest discover -s tests
+      - name: Run the tests
+        if: runner.os != 'Linux'
+        run: python -m unittest discover -s tests
+      - name: Install the bundler
+        run: python -m pip install pyinstaller
+      - name: Build the window and the command line
+        shell: bash
+        run: |
+          icon="assets/icon.${{ runner.os == 'macOS' && 'icns' || 'ico' }}"
+          pyinstaller --noconfirm --windowed ${{ runner.os != 'macOS' && '--onefile' || '' }} --icon "$icon" --add-data "assets/icon-256.png:assets" --add-data "assets/icon-64.png:assets" --name "Resilio Sync Cleaner" resilio_clean_gui.py
+          pyinstaller --noconfirm --onefile --console --icon "$icon" --name resilio-clean resilio_clean.py
+      - name: Check that the command line starts
+        shell: bash
+        run: ./dist/resilio-clean --version
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory upload, package | Out-Null
+          Copy-Item "dist/Resilio Sync Cleaner.exe", "dist/resilio-clean.exe", README.md, LICENSE, NOTICE package/
+          Compress-Archive -Path package/* -DestinationPath "upload/Resilio-Sync-Cleaner-${{ github.ref_name }}-${{ matrix.name }}.zip"
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir upload package
+          cp -R "dist/Resilio Sync Cleaner.app" package/
+          cp dist/resilio-clean README.md LICENSE NOTICE package/
+          ditto -c -k package "upload/Resilio-Sync-Cleaner-${{ github.ref_name }}-${{ matrix.name }}.zip"
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir upload package
+          cp "dist/Resilio Sync Cleaner" dist/resilio-clean README.md LICENSE NOTICE package/
+          tar -czf "upload/Resilio-Sync-Cleaner-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" -C package .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: upload/*
+
+  publish:
+    name: Publish the release
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: upload
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=".github/release-notes/${{ github.ref_name }}.md"
+          if [ -f "$notes" ]; then
+            gh release create "${{ github.ref_name }}" upload/* --title "Resilio Sync Cleaner ${{ github.ref_name }}" --notes-file "$notes"
+          else
+            gh release create "${{ github.ref_name }}" upload/* --title "Resilio Sync Cleaner ${{ github.ref_name }}" --generate-notes
+          fi

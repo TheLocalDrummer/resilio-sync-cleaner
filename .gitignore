@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+# built by make_app.py
+Resilio Sync Cleaner.app/
+# built by a standalone build
+build/
+dist/
+*.spec

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Resilio Sync Cleaner</title>
+  <g transform="translate(512 512) scale(0.86) translate(-512 -512)">
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="#23262d"/>
+  <!-- a sweep: three quarters of a circle ending in an arrowhead -->
+  <path d="M 741.8 319.2 A 300 300 0 1 1 319.2 282.2" fill="none" stroke="#ffffff" stroke-width="84" stroke-linecap="round"/>
+  <polygon points="411.1,205.0 244.0,208.2 379.0,369.0" fill="#ffffff" stroke="#ffffff" stroke-width="36" stroke-linejoin="round"/>
+  <!-- what is left behind: clean -->
+  <path d="M 492 396 Q 516 528 648 552 Q 516 576 492 708 Q 468 576 336 552 Q 468 528 492 396 Z" fill="#5b8cff"/>
+  <path d="M 640 352 Q 649 399 696 408 Q 649 417 640 464 Q 631 417 584 408 Q 631 399 640 352 Z" fill="#5b8cff"/>
+  </g>
+</svg>
