@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+### Fixed
+
+- On Windows, the scan stopped with "path is on mount '\\\\.\\NUL'" when a folder's Archive held a file named like a
+  device (NUL, CON, COM1 and similar). Such files are now read correctly, counted in the report, and never offered
+  for removal.
+
 ## 0.1.0
 
 First release.

@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 # Where each database cleanup has been run for real. The tool does not trust version numbers: it compares the
 # format of each folder's index (below) with the formats these runs had.
 SEEN_ON = {2: ["macOS, Resilio Sync 3.1.2", "Windows, Resilio Sync 2.7.3"],
