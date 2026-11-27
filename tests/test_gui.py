@@ -191,6 +191,22 @@ class GuiTest(unittest.TestCase):
         self.app.show_start()
         self.scan()                                          # and the next scan is not affected
 
+    def test_progress_screen_counts_the_work(self):
+        self.app.start_scan()
+        self.assertEqual(self.app.ticker.cget("text"), "")       # nothing has been done yet
+        self.pump(lambda: self.app.screen in ("report", "failed"))
+        line = gui.ticker_text(gui.rc.TALLY)
+        self.assertRegex(line, r"\d+ files? checked  ·  \d+ database records read")
+        self.assertNotIn("moved", line)                          # a count that has not started is not shown
+        tally = gui.rc.Tally()
+        tally.doing = "compacting the database"
+        tally.counts.update(files_moved=1, records_removed=48112, bytes_copied=3 * 1000 ** 3)
+        self.assertEqual(gui.ticker_text(tally),
+                         "Compacting the database…  ·  1 file moved  ·  48,112 records removed  ·  3.0 GB copied")
+        self.app.show_start()
+        self.app.show_progress("Again")
+        self.assertEqual(gui.ticker_text(gui.rc.TALLY), "")      # each job starts from zero
+
     def test_past_cleanups_say_what_was_removed_and_whether_it_can_be_undone(self):
         self.scan()
         with mock.patch.object(gui.messagebox, "askyesno", return_value=True):

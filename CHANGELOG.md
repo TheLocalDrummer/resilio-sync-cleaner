@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- The progress screen counts the work as it happens, next to the clock: files checked, database records read,
+  files moved, records removed and data copied. During a long single step, such as waiting for Resilio to close
+  or compacting a database, it names the step. Rehearsals on a copy are not counted as removals.
+
+### Changed
+
+- Cancelling a scan takes effect at the next file or record instead of at the next folder.
+- Copies of a database made for reading, rehearsing or checking are counted as they are written.
+
 ## 0.1.1
 
 ### Fixed

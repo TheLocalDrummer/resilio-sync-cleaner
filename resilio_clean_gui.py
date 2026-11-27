@@ -288,6 +288,26 @@ def open_path(path):
         messagebox.showerror("Resilio Sync Cleaner", f"Could not open {path}:\n{e}")
 
 
+TICKER = (("files_checked", "file checked", "files checked"),
+          ("records_read", "database record read", "database records read"),
+          ("files_moved", "file moved", "files moved"),
+          ("files_deleted", "file deleted", "files deleted"),
+          ("records_removed", "record removed", "records removed"),
+          ("db_steps", "database step", "database steps"))
+
+
+def ticker_text(tally):
+    """The live line on the progress screen: the long step under way, then every count that has started."""
+    counts = dict(tally.counts)
+    parts = [tally.doing[:1].upper() + tally.doing[1:] + "…"] if tally.doing else []
+    for kind, one, many in TICKER:
+        if counts[kind]:
+            parts.append(f"{counts[kind]:,} {one if counts[kind] == 1 else many}")
+    if counts["bytes_copied"]:
+        parts.append(f"{rc.human(counts['bytes_copied'])} copied")
+    return "  ·  ".join(parts)
+
+
 class QueueWriter:
     """Stands in for stdout while a worker runs, so everything the core prints lands in the log pane."""
 
@@ -387,6 +407,7 @@ class App:
         self._poll_id = self.root.after(100, self._poll)
         self._wheel_target = None  # (canvas, inner frame) of the scrolling area on the current screen
         self.cancel_requested = self.cancel_armed = self.cancelled = False
+        rc.TALLY.checkpoint = self._cancel_point   # a cancelled scan stops at the next thing it counts
         self.cancel_btn = None
         root.bind_all("<MouseWheel>", self._on_wheel)
         root.bind_all("<Button-4>", lambda e: self._on_wheel(e, -1))  # Linux sends wheel turns as buttons 4 and 5
@@ -685,6 +706,7 @@ class App:
         for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.root.unbind_all(seq)
         self.root.after_cancel(self._poll_id)
+        rc.TALLY.checkpoint = None
         self.body.destroy()
 
     def _options(self):
@@ -820,15 +842,23 @@ class App:
         self.bar.pack(fill="x", pady=(0, 6))
         self.bar.start(12)
         started = time.time()
-        clock = self.lab(self.body, "", "muted")
-        clock.pack(anchor="w", pady=(0, 10))
+        line = tk.Frame(self.body, bg=self.c["bg"])
+        line.pack(fill="x", pady=(0, 2 if hint else 10))
+        clock = self.lab(line, "", "muted")
+        clock.pack(side="left")
+        self.ticker = self.lab(line, "", "small")     # what the tool has done so far, counted as it happens
+        self.ticker.pack(side="right")
+        if hint:
+            self.lab(self.body, hint, "muted").pack(anchor="w", pady=(0, 10))
+        rc.TALLY.reset()
 
         def tick():
             if not clock.winfo_exists() or self.screen != "progress":
                 return
             sec = int(time.time() - started)
-            clock.configure(text=f"{sec // 60}:{sec % 60:02d} so far." + ("  " + hint if hint else ""))
-            self.root.after(1000, tick)
+            clock.configure(text=f"{sec // 60}:{sec % 60:02d} so far")
+            self.ticker.configure(text=ticker_text(rc.TALLY))
+            self.root.after(200, tick)
 
         tick()
         self.cancel_requested = self.cancel_armed = self.cancelled = False

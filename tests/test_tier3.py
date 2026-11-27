@@ -328,6 +328,34 @@ class Tier3Test(unittest.TestCase):
         self.assertEqual(rc.main(["restore", run_dir, "--no-process-control"]), 0)
         self.assertTrue(os.path.exists(made[os.path.join("docs", "gone.bin")]))
 
+    def test_the_work_is_counted_as_it_happens(self):
+        self.make()
+        rc.TALLY.reset()
+        code, run_dir, state, out = self.go(SKIP + ["synced"])
+        counts = rc.TALLY.counts
+        self.assertEqual(counts["records_removed"], 5)        # 3 file rows and 2 piece-data rows; rehearsals excluded
+        self.assertGreaterEqual(counts["records_read"], 7)    # at least every row of the files table
+        self.assertGreater(counts["files_checked"], 0)
+        self.assertGreater(counts["bytes_copied"], 0)         # the copies the rehearsals ran on
+        self.assertEqual(rc.TALLY.doing, "")                  # no step is left named once the work is over
+        with rc.doing("waiting"):
+            self.assertEqual(rc.TALLY.doing, "waiting")
+        self.assertEqual(rc.TALLY.doing, "")
+
+    def test_a_large_copy_is_counted_piece_by_piece(self):
+        src, dst = os.path.join(self.root, "src"), os.path.join(self.root, "dst")
+        with open(src, "wb") as fh:
+            fh.write(b"x" * 2500)
+        rc.TALLY.reset()
+        seen = []
+        with mock.patch.object(rc, "COPY_CHUNK", 1000), \
+                mock.patch.object(rc.TALLY, "checkpoint", lambda: seen.append(rc.TALLY.counts["bytes_copied"])):
+            rc.copy_file(src, dst, stat=True)
+        self.assertEqual(seen, [1000, 2000, 2500])
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"x" * 2500)
+        self.assertEqual(int(os.path.getmtime(dst)), int(os.path.getmtime(src)))
+
     def test_each_database_cleanup_is_rehearsed_on_a_copy_first(self):
         self.make()
         code, run_dir, state, out = self.go(SKIP + ["synced"])

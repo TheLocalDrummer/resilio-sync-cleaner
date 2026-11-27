@@ -11,6 +11,7 @@ Standard library only; Python 3.8+.
 """
 import argparse
 import collections
+import contextlib
 import csv
 import json
 import os
@@ -25,7 +26,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 # Where each database cleanup has been run for real. The tool does not trust version numbers: it compares the
 # format of each folder's index (below) with the formats these runs had.
 SEEN_ON = {2: ["macOS, Resilio Sync 3.1.2", "Windows, Resilio Sync 2.7.3"],
@@ -66,6 +67,64 @@ MANUAL_QUIT_WAIT = 600       # seconds to wait for a person to quit Resilio when
 
 class Abort(Exception):
     pass
+
+
+class Tally:
+    """Running counts of the work done so far, for a progress display.
+
+    The thread doing the work adds to them; a display only reads. "doing" names a long single step (waiting for
+    Resilio to close, compacting a database) during which the counts stand still. "checkpoint", when set, is
+    called on every count and may raise to stop the work.
+    """
+    KINDS = ("files_checked", "records_read", "files_moved", "files_deleted", "records_removed", "bytes_copied",
+             "db_steps")
+
+    def __init__(self):
+        self.checkpoint = None
+        self.reset()
+
+    def reset(self):
+        self.counts = dict.fromkeys(self.KINDS, 0)
+        self.doing = ""
+
+
+TALLY = Tally()
+DB_STEP = 20_000             # SQLite reports back after this many of its own steps while a statement runs
+COPY_CHUNK = 4 * 1024 * 1024
+
+
+def note(kind, n=1):
+    TALLY.counts[kind] += n
+    if TALLY.checkpoint:
+        TALLY.checkpoint()
+
+
+@contextlib.contextmanager
+def doing(what):
+    """Name the step under way for the progress display, for as long as the block runs."""
+    before, TALLY.doing = TALLY.doing, what
+    try:
+        yield
+    finally:
+        TALLY.doing = before
+
+
+def _db_step():
+    TALLY.counts["db_steps"] += DB_STEP
+    return 0
+
+
+def copy_file(src, dst, stat=False):
+    """Copy a file in pieces, counting the bytes, so a large copy shows as progress."""
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        while True:
+            chunk = fin.read(COPY_CHUNK)
+            if not chunk:
+                break
+            fout.write(chunk)
+            note("bytes_copied", len(chunk))
+    if stat:
+        shutil.copystat(src, dst)
 
 
 # ---------------------------------------------------------------- decoding
@@ -384,6 +443,7 @@ def tree_size(path):
     total = 0
     for root, _dirs, files in os.walk(path):
         for f in files:
+            note("files_checked")
             try:
                 total += os.lstat(os.path.join(root, f)).st_size
             except OSError:
@@ -943,6 +1003,7 @@ def scan_archive(prefs, root, mcon, min_age_days, now):
         for folder, _dirs, names in os.walk(top):
             for name in names:
                 path = os.path.join(folder, name)
+                note("files_checked")
                 try:
                     st = os.lstat(path)
                 except OSError:
@@ -967,6 +1028,7 @@ def scan_archive(prefs, root, mcon, min_age_days, now):
     keys = {"revisions": [], "deleted": [], "stale": []}
     try:
         for (key,) in mcon.execute("select path from deleted_files2"):
+            note("records_read")
             summary["index_rows"] += 1
             name = key if isinstance(key, str) else bytes(key).decode("utf-8", "surrogateescape")
             if name in kind_of:
@@ -988,8 +1050,9 @@ def open_readonly(db, tmp_dir, notes):
     if wal_size(db) > 0:
         os.makedirs(tmp_dir, exist_ok=True)
         copy = os.path.join(tmp_dir, os.path.basename(db))
-        shutil.copyfile(db, copy)
-        shutil.copyfile(db + "-wal", copy + "-wal")
+        with doing("copying a database to read it safely"):
+            copy_file(db, copy)
+            copy_file(db + "-wal", copy + "-wal")
         notes.append(f"{os.path.basename(db)}: Resilio left a {human(wal_size(db))} WAL; scanned a private copy")
         con = sqlite3.connect(copy)
     else:
@@ -1006,6 +1069,7 @@ def scan_storage_files(storage, setup, now):
     referenced = setup["sync_raw"]
     for name in sorted(os.listdir(storage)):
         p = os.path.join(storage, name)
+        note("files_checked")
         try:
             st = os.lstat(p)
         except OSError:
@@ -1109,6 +1173,7 @@ def scan_folder(folder, opts, tmp_dir, now, tomb_writer, meta_writer):
         root = folder["path"]
 
         for path, data in fcon.execute("select path, data from files"):
+            note("records_read")
             try:
                 f = sfe_fields(data)
                 state, kind = f[2], f[4]
@@ -1201,6 +1266,7 @@ def scan_folder(folder, opts, tmp_dir, now, tomb_writer, meta_writer):
         unref_hashes = []
         missing_alive = set(alive_hashes)
         for h, n in mcon.execute("select hash, length(data) from meta"):
+            note("records_read")
             n += len(h)
             if h in alive_hashes or h in alive_refs:
                 kind_ = "alive"
@@ -1588,6 +1654,7 @@ def move_item(src, dst):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.lstat(src).st_dev == os.stat(os.path.dirname(dst)).st_dev:
         os.rename(src, dst)
+        note("files_moved")
         return
     size = item_size(src)
     if shutil.disk_usage(os.path.dirname(dst)).free < size:
@@ -1600,6 +1667,8 @@ def move_item(src, dst):
         shutil.rmtree(dst, ignore_errors=True) if os.path.isdir(dst) else os.remove(dst)
         raise OSError("copy did not match the original; original left in place")
     shutil.rmtree(src) if os.path.isdir(src) else os.remove(src)
+    note("bytes_copied", size)
+    note("files_moved")
 
 
 def snapshot(dirs, exclude):
@@ -1661,6 +1730,7 @@ def clean_tier1(file_items, chosen, run_dir, storage, prefs_dirs, no_backup):
             if no_backup:
                 shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
                 rec["status"] = "deleted"
+                note("files_deleted")
             else:
                 where = "storage" if os.path.dirname(path) == storage else f"folder-{prefs_dirs.index(os.path.dirname(path))}"
                 rec["backup"] = os.path.join(run_dir, "backup", "files", cat, where, os.path.basename(path))
@@ -1960,7 +2030,11 @@ def remove_rows(folder, db, table, key, keys, backup, label, row_check=None, reb
     rec = {"folder": folder, "db": db, "table": table, "key": key, "label": label, "rows": len(keys),
            "status": "pending", "backup": backup, "db_bytes_before": os.path.getsize(db)}
     os.makedirs(os.path.dirname(backup), exist_ok=True)
+    trial = folder == "trial"               # a rehearsal or check, on a copy
+    on = " on a copy" if trial else ""
     con = sqlite3.connect(db, isolation_level=None, timeout=5)
+    con.set_progress_handler(_db_step, DB_STEP)
+    was_doing = TALLY.doing
     try:
         before = db_facts(con)
         if text_key:
@@ -1975,6 +2049,7 @@ def remove_rows(folder, db, table, key, keys, backup, label, row_check=None, reb
         con.execute(ddl.replace(f"CREATE TABLE {table}", f"CREATE TABLE bak.{table}", 1))
         con.execute(f"CREATE TEMP TABLE doomed(k BLOB NOT NULL PRIMARY KEY) WITHOUT ROWID")
         # 1. copy the rows to the backup file and commit that on its own, before anything is removed
+        TALLY.doing = f"backing up the records{on}"
         con.execute("BEGIN")
         con.executemany("INSERT INTO doomed VALUES(?)", params)
         con.execute(f"INSERT INTO bak.{table} SELECT * FROM main.{table} WHERE {match} IN (SELECT k FROM doomed)")
@@ -1984,11 +2059,15 @@ def remove_rows(folder, db, table, key, keys, backup, label, row_check=None, reb
             rec["status"] = f"failed: only {saved:,} of {len(keys):,} rows could be backed up; nothing removed"
             return rec
         if row_check:
-            vetoed = sum(1 for (d,) in con.execute(f"select data from bak.{table}") if not row_check(d))
+            vetoed = 0
+            for (d,) in con.execute(f"select data from bak.{table}"):
+                note("records_read")
+                vetoed += not row_check(d)
             if vetoed:
                 rec["status"] = f"failed: {vetoed:,} rows are not what the scan saw; nothing removed"
                 return rec
         # 2. remove them in one transaction; any surprise in the count undoes it
+        TALLY.doing = f"removing the records{on}"
         con.execute("BEGIN IMMEDIATE")
         removed = con.execute(f"DELETE FROM main.{table} WHERE {match} IN (SELECT k FROM doomed)").rowcount
         if removed != len(keys):
@@ -1997,15 +2076,19 @@ def remove_rows(folder, db, table, key, keys, backup, label, row_check=None, reb
             return rec
         con.execute("COMMIT")
         rec["status"] = "removed"
+        if not trial:
+            note("records_removed", removed)
         # 3. rebuild the file so the space is actually given back
         con.execute("DROP TABLE temp.doomed")
         con.execute("DETACH DATABASE bak")
         con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         if rebuild:   # a rehearsal on a copy skips this: it is the slow part and changes nothing that is checked
+            TALLY.doing = f"compacting the database{on}"
             con.execute("VACUUM")
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         # 4. verify
         problems = []
+        TALLY.doing = f"checking the database{on}"
         check = con.execute("pragma integrity_check").fetchone()[0]
         if check != "ok":
             problems.append(f"integrity check: {str(check)[:120]}")
@@ -2023,6 +2106,7 @@ def remove_rows(folder, db, table, key, keys, backup, label, row_check=None, reb
             return rec
         rec["problems"] = [f"after removal: {e}"]
     finally:
+        TALLY.doing = was_doing
         con.close()
     rec["db_bytes_after"] = os.path.getsize(db)
     if rec["problems"]:
@@ -2231,6 +2315,7 @@ def prompt_tier3(rep, results, opts, run_dir):
 def restore_db(rec):
     """Put backed-up rows back. Rows that exist again (Resilio rewrote them) are left as they are."""
     con = sqlite3.connect(rec["db"], isolation_level=None, timeout=5)
+    con.set_progress_handler(_db_step, DB_STEP)
     try:
         if not os.path.isfile(rec["backup"]):
             rec.setdefault("problems", []).append(f"backup file is missing: {rec['backup']}")
@@ -2325,7 +2410,8 @@ class Session:
         self.uptime_before = self.resilio.uptime(pids[0]) if pids else None
         if pids:
             print("Stopping Resilio Sync...")
-            self.stopped = self.resilio.stop()
+            with doing("waiting for Resilio to close"):
+                self.stopped = self.resilio.stop()
         else:
             print("Resilio Sync is not running.")
 
@@ -2634,9 +2720,10 @@ def rehearse(db, table, key, keys, work_dir, row_check=None):
         if shutil.disk_usage(work_dir).free < need:
             return None, f"skipped: it needs {human(need)} free for the copy"
         copy = os.path.join(work_dir, "copy.db")
-        for ext in ("", "-wal", "-shm"):
-            if os.path.exists(db + ext):
-                shutil.copy2(db + ext, copy + ext)
+        with doing("copying the database for the rehearsal"):
+            for ext in ("", "-wal", "-shm"):
+                if os.path.exists(db + ext):
+                    copy_file(db + ext, copy + ext, stat=True)
         return _trial(copy, table, key, list(keys), os.path.join(work_dir, "rows.sqlite"), row_check, rebuild=False)
     except Exception as e:  # a rehearsal must report, not stop the run
         return False, f"FAILED: {type(e).__name__}: {e}"
@@ -2674,9 +2761,10 @@ def trial_folder(fr, trial_dir):
         copies = {}
         for name, db in dbs.items():
             copies[name] = os.path.join(trial_dir, name + ".db")
-            for ext in ("", "-wal", "-shm"):
-                if os.path.exists(db + ext):
-                    shutil.copy2(db + ext, copies[name] + ext)
+            with doing("copying the databases for the check"):
+                for ext in ("", "-wal", "-shm"):
+                    if os.path.exists(db + ext):
+                        copy_file(db + ext, copies[name] + ext, stat=True)
         con = sqlite3.connect(copies["files"])
         try:
             out["encoding"] = con.execute("pragma encoding").fetchone()[0]
