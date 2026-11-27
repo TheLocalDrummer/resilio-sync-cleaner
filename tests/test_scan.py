@@ -305,5 +305,42 @@ class ScanTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(synced, "bk")))
 
 
+class DeviceNameTest(unittest.TestCase):
+    """A file in the Archive named like a Windows device (NUL, CON...) used to stop the scan on Windows."""
+
+    def test_names_windows_reserves(self):
+        for rel in ("nul", "NUL", "docs/nul.txt", "a\\Con", "x/COM1.log", "lpt9", "aux "):
+            self.assertTrue(rc.device_name(rel), rel)
+        for rel in ("null", "console.txt", "docs/nul1", "com10", "annul/file"):
+            self.assertFalse(rc.device_name(rel), rel)
+
+    def test_archive_scan_survives_such_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            root = os.path.join(tmp, "synced")
+            arch = os.path.join(root, ".sync", "Archive")
+            os.makedirs(os.path.join(arch, "docs"))
+            for rel in ("ok.txt", os.path.join("docs", "nul")):
+                with open(rc.extended_path(os.path.join(arch, rel)), "wb") as fh:   # extended: a real file on Windows
+                    fh.write(b"x" * 10)
+                os.utime(rc.extended_path(os.path.join(arch, rel)), (time.time() - 40 * 86400,) * 2)
+            con = sqlite3.connect(":memory:")
+            con.execute("create table deleted_files2(path, hash, data)")
+            try:
+                summary, prunable, _keys = rc.scan_archive(os.path.join(root, ".sync"), root, con, 14, time.time())
+            finally:
+                con.close()
+                if rc.SYS == "Windows":    # the ordinary cleanup cannot remove a file called nul
+                    os.remove(rc.extended_path(os.path.join(arch, "docs", "nul")))
+            self.assertEqual((summary["files"], summary["bytes"]), (2, 20))
+            offered = sorted(rel for _p, rel, _s in prunable["deleted"])
+            if rc.SYS == "Windows":
+                self.assertEqual(summary["reserved"], 1)
+                self.assertEqual(offered, ["ok.txt"])             # the device-named file is never offered
+            else:
+                self.assertEqual(summary["reserved"], 0)
+                self.assertEqual(offered, [os.path.join("docs", "nul"), "ok.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()

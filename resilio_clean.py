@@ -303,6 +303,9 @@ def extra_cleanup_lines(fr):
                      f"older than {days} days: {part['old_files']:,} files, {human(part['old_bytes'])}")
         if a.get("stale_rows"):
             L.append(f"    Index rows for files no longer in the Archive: {a['stale_rows']:,}")
+        if a.get("reserved"):
+            L.append(f"    Not offered: {a['reserved']:,} files whose names Windows reserves for devices (such as NUL). "
+                     "This tool leaves those alone.")
     return L
 
 
@@ -650,14 +653,31 @@ def plain_path(path):
     return path
 
 
-def disk_path(root, index_path):
-    """Where an index entry lives on disk. On Windows in extended form, so paths over 260 characters work."""
-    p = os.path.join(root, *index_path.split(INDEX_SEP))
-    if SYS == "Windows":
-        p = p.replace("/", "\\")   # the extended form below takes backslashes only
-    if SYS == "Windows" and not p.startswith("\\\\?\\"):
+def extended_path(p):
+    """On Windows, the extended form of a path: no 260-character limit, and names such as NUL are taken literally."""
+    if SYS != "Windows":
+        return p
+    p = p.replace("/", "\\")   # the extended form takes backslashes only
+    if not p.startswith("\\\\?\\"):
         p = ("\\\\?\\UNC\\" + p[2:]) if p.startswith("\\\\") else "\\\\?\\" + p
     return p
+
+
+def disk_path(root, index_path):
+    """Where an index entry lives on disk. On Windows in extended form, so paths over 260 characters work."""
+    return extended_path(os.path.join(root, *index_path.split(INDEX_SEP)))
+
+
+_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"{d}{n}" for d in ("COM", "LPT") for n in range(1, 10)}
+
+
+def device_name(rel):
+    """True if any part of a relative path is a name Windows reserves for a device (NUL, CON, COM1, nul.txt...).
+
+    Windows resolves such a name to the device instead of the file unless the path is in extended form, so a file
+    called that cannot be handled like any other.
+    """
+    return any(part.split(".")[0].rstrip(" ").upper() in _DEVICE_NAMES for part in re.split(r"[\\/]", rel))
 
 
 def read_setup(storage):
@@ -913,21 +933,22 @@ def scan_archive(prefs, root, mcon, min_age_days, now):
     """
     arch = os.path.join(prefs, "Archive")
     cutoff = now - min_age_days * 86400
-    summary = {"files": 0, "bytes": 0, "index_rows": 0, "stale_rows": 0, "min_age_days": min_age_days,
+    summary = {"files": 0, "bytes": 0, "index_rows": 0, "stale_rows": 0, "min_age_days": min_age_days, "reserved": 0,
                "revisions": {"files": 0, "bytes": 0, "old_files": 0, "old_bytes": 0},
                "deleted": {"files": 0, "bytes": 0, "old_files": 0, "old_bytes": 0}}
     prunable = {"revisions": [], "deleted": []}
     kind_of, on_disk = {}, set()
     if os.path.isdir(arch) and not os.path.islink(arch):
-        for folder, _dirs, names in os.walk(arch):
+        top, base = extended_path(arch), extended_path(root)   # extended, so a file called NUL is read as a file
+        for folder, _dirs, names in os.walk(top):
             for name in names:
                 path = os.path.join(folder, name)
                 try:
                     st = os.lstat(path)
                 except OSError:
                     continue
-                rel = os.path.relpath(path, arch)
-                kind = "revisions" if any(os.path.lexists(os.path.join(root, o)) for o in archived_original(rel)) \
+                rel = path[len(top):].lstrip("\\/")
+                kind = "revisions" if any(os.path.lexists(os.path.join(base, o)) for o in archived_original(rel)) \
                     else "deleted"
                 on_disk.add(rel)
                 part = summary[kind]
@@ -935,10 +956,13 @@ def scan_archive(prefs, root, mcon, min_age_days, now):
                 summary["bytes"] += st.st_size
                 part["files"] += 1
                 part["bytes"] += st.st_size
+                if SYS == "Windows" and device_name(rel):
+                    summary["reserved"] += 1   # counted, never offered: moving it could address the device instead
+                    continue
                 if st.st_mtime < cutoff:
                     part["old_files"] += 1
                     part["old_bytes"] += st.st_size
-                    prunable[kind].append((path, rel, st.st_size))
+                    prunable[kind].append((os.path.join(arch, rel), rel, st.st_size))
                     kind_of[rel] = kind
     keys = {"revisions": [], "deleted": [], "stale": []}
     try:
